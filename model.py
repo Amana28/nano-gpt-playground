@@ -10,6 +10,7 @@ https://github.com/huggingface/transformers/blob/main/src/transformers/models/gp
 import math
 import inspect
 from dataclasses import dataclass
+from einops import einsum, rearrange
 
 import torch
 import torch.nn as nn
@@ -27,6 +28,9 @@ class LayerNorm(nn.Module):
         return F.layer_norm(input, self.weight.shape, self.weight, self.bias, 1e-5)
 
 class CausalSelfAttention(nn.Module):
+    """
+    nanoGPT implementation of multi-head attention
+    """
 
     def __init__(self, config):
         super().__init__()
@@ -42,7 +46,8 @@ class CausalSelfAttention(nn.Module):
         self.n_embd = config.n_embd
         self.dropout = config.dropout
         # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
-        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        # self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        self.flash = False
         if not self.flash:
             print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
             # causal mask to ensure that attention is only applied to the left in the input sequence
@@ -75,6 +80,13 @@ class CausalSelfAttention(nn.Module):
         y = self.resid_dropout(self.c_proj(y))
         return y
 
+class CausalSelfAttentionGQA(nn.Module):
+    """
+        Grouped Query Attention (GQA)
+    """
+
+
+
 class MLP(nn.Module):
 
     def __init__(self, config):
@@ -96,7 +108,16 @@ class Block(nn.Module):
     def __init__(self, config):
         super().__init__()
         self.ln_1 = LayerNorm(config.n_embd, bias=config.bias)
-        self.attn = CausalSelfAttention(config)
+        assert config.n_headgroup <= config.n_head, "n_headgroup must be <= n_head"
+        assert config.n_head % config.n_headgroup == 0, "n_head must be divisible by n_headgroup"
+        if config.n_headgroup > 1:
+            print("Using GQA with n_headgroup =", config.n_headgroup)
+            self.attn = CausalSelfAttentionGQA(config)
+        elif config.n_headgroup == 1:
+            print("Using MHA")
+            self.attn = CausalSelfAttention(config)
+        else:
+            raise ValueError("n_headgroup must be an integer >= 1")
         self.ln_2 = LayerNorm(config.n_embd, bias=config.bias)
         self.mlp = MLP(config)
 
@@ -111,9 +132,10 @@ class GPTConfig:
     vocab_size: int = 50304 # GPT-2 vocab_size of 50257, padded up to nearest multiple of 64 for efficiency
     n_layer: int = 12
     n_head: int = 12
+    n_headgroup: int = 3
     n_embd: int = 768
     dropout: float = 0.0
-    bias: bool = True # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
+    bias: bool = False # True: bias in Linears and LayerNorms, like GPT-2. False: a bit better and faster
 
 class GPT(nn.Module):
 
