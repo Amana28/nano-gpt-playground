@@ -84,6 +84,86 @@ class CausalSelfAttentionGQA(nn.Module):
     """
         Grouped Query Attention (GQA)
     """
+    def __init__(self, config):
+        super().__init__()
+        assert config.n_embd % config.n_head == 0
+        assert config.n_head % config.n_headgroup == 0, "n_head must be divisible by n_headgroup" # assert just in case
+        
+        # Store configs
+        self.n_head = config.n_head
+        self.n_embd = config.n_embd
+        self.dropout = config.dropout
+        self.n_headgroup = config.n_headgroup  # Number of heads per group
+        
+        # Each query head has dimension (head_size)
+        self.head_size = config.n_embd // config.n_head
+        
+        # Number of K/V groups
+        self.num_kv_groups = config.n_head // config.n_headgroup
+        
+        # Projections
+        self.c_attn_q = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)   # later split into n_head Qs
+        self.c_attn_k = nn.Linear(config.n_embd, self.num_kv_groups * self.head_size, bias=config.bias)   # later split into num_group Ks
+        self.c_attn_v = nn.Linear(config.n_embd, self.num_kv_groups * self.head_size, bias=config.bias)   # later split into num_group Vs
+        
+        # Output projection
+        self.c_proj = nn.Linear(config.n_embd, config.n_embd, bias=config.bias)
+        
+        # Regularization
+        self.attn_dropout = nn.Dropout(config.dropout)
+        self.resid_dropout = nn.Dropout(config.dropout)
+        
+        # flash attention make GPU go brrrrr but support is only in PyTorch >= 2.0
+        self.flash = hasattr(torch.nn.functional, 'scaled_dot_product_attention')
+        # self.flash = False
+        if not self.flash:
+            print("WARNING: using slow attention. Flash Attention requires PyTorch >= 2.0")
+            # causal mask to ensure that attention is only applied to the left in the input sequence
+            self.register_buffer("bias", torch.tril(torch.ones(config.block_size, config.block_size))
+                                        .view(1, 1, config.block_size, config.block_size))
+
+    def forward(self, x):
+        B, T, C = x.size()  # batch, sequence length, embedding dim
+        
+        # Calculate queries for all heads
+        q = self.c_attn_q(x)
+        q = rearrange(q, 'b t (h d) -> b h t d', h=self.n_head)  # (B, n_head, T, head_size)
+        
+        # Calculate keys and values for num_kv_groups heads
+        k = self.c_attn_k(x)
+        v = self.c_attn_v(x)
+        k = rearrange(k, 'b t (g d) -> b g t d', g=self.num_kv_groups)  # (B, num_kv_groups, T, head_size)
+        v = rearrange(v, 'b t (g d) -> b g t d', g=self.num_kv_groups)  # (B, num_kv_groups, T, head_size)
+        
+        # Repeat keys and values for each group
+        k = k.repeat_interleave(self.n_headgroup, dim=1)
+        v = v.repeat_interleave(self.n_headgroup, dim=1)
+        
+        # Causal self-attention
+        if self.flash:
+            # Efficient attention using Flash Attention CUDA kernels
+            y = torch.nn.functional.scaled_dot_product_attention(
+                q, k, v, 
+                attn_mask=None, 
+                dropout_p=self.dropout if self.training else 0, 
+                is_causal=True
+            )
+        else:
+            # Manual implementation of attention using einsum
+            # Compute attention scores: Q @ K^T
+            att = einsum(q, k, 'b h t d, b h s d -> b h t s') * (1.0 / math.sqrt(self.head_size))
+            att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float('-inf'))
+            att = F.softmax(att, dim=-1)
+            att = self.attn_dropout(att)
+            # Compute attention output: att @ V
+            y = einsum(att, v, 'b h t s, b h s d -> b h t d')
+        
+        # Re-assemble all head outputs side by side
+        y = rearrange(y, 'b h t d -> b t (h d)')
+        
+        # Output projection
+        y = self.resid_dropout(self.c_proj(y))
+        return y
 
 
 
